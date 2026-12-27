@@ -1,7 +1,9 @@
 """Webcam head tracking -> mouse look (Windows).
 
 Install:  pip install mediapipe==0.10.21 opencv-python numpy mss
-Run:      python head_look.py
+Download https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+and put face_landmarker.task beside this script.
+Run:      python test1.py
 
 F9  = calibrate and turn on / turn off
 F10 = quit
@@ -53,9 +55,9 @@ SEARCH = 0.2             # how far (fraction of screen) to look for the dash
 GLIDE = 0.6              # share of the measured error to correct each time
 MAX_NUDGE = 2            # most mouse counts per frame while gliding
 HOLD_WITHIN = 6          # screen pixels of error that count as lined up
-LOST_TIME = 0.2          # seconds the dash is missing before pressing 5
 SNAP_OVER = 60           # screen pixels off that snaps instead of gliding
-SNAP_CHECKS = 2          # checks in a row that must agree before snapping
+SNAP_CHECKS = 5          # consistent checks in a row before snapping
+SNAP_TOLERANCE = 20      # maximum error change from first snap check (pixels)
 MAX_SNAPS = 3            # give up until you move, if snapping doesn't help
 MAX_STEP = 50            # most mouse counts per frame while tracking
 USE_SCREEN_MATCH = True  # False = turn picture correction off
@@ -175,6 +177,29 @@ def return_home(sct, reference, ppc):
         time.sleep(0.2)
 
 
+def calibrate_screen(sct):
+    if not USE_SCREEN_MATCH:
+        return None, np.zeros(2)
+    reference = save_reference(grab_screen(sct))
+    across = measure(sct, reference, 0)
+    ppc = np.array([across, across])  # assume up/down has the same sensitivity
+    if across:
+        return_home(sct, reference, across)
+    print("Pixels per mouse count:", ppc.round(2))
+    if not ppc.all():
+        print("Could not measure movement. Screen correction is disabled; "
+              "adjust REGION and recalibrate.")
+    return reference, ppc
+
+
+def update_snap_checks(diff, previous, count):
+    if diff is None or np.abs(diff).max() <= SNAP_OVER:
+        return 0, None
+    if previous is None or np.abs(diff - previous).max() > SNAP_TOLERANCE:
+        return 1, diff.copy()
+    return count + 1, previous
+
+
 def pressed(vk, state={}):
     """True once per key press, even when the game has focus."""
     down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
@@ -202,8 +227,10 @@ def apply_deadzone(angles):
 
 def main():
     if not os.path.exists(MODEL_PATH):
-        raise SystemExit("face_landmarker.task is missing. "
-                         "Put it in the same folder as this script.")
+        raise SystemExit("face_landmarker.task is missing. Download it from "
+                         "https://storage.googleapis.com/mediapipe-models/"
+                         "face_landmarker/face_landmarker/float16/1/"
+                         "face_landmarker.task and put it beside this script.")
 
     options = mp.tasks.vision.FaceLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=MODEL_PATH),
@@ -226,9 +253,9 @@ def main():
     reference, last_fix = None, 0.0
     ppc = np.zeros(2)           # screen pixels per mouse count
     game_window = None
-    lost_since = None
     pending = np.zeros(2)       # correction still to be applied
     bad_checks, snaps = 0, 0
+    snap_error = None
     sct = getattr(mss, "MSS", mss.mss)()
     mid = np.array([user32.GetSystemMetrics(0) // 2,
                     user32.GetSystemMetrics(1) // 2])
@@ -284,23 +311,19 @@ def main():
                         samples, active = None, True
                         smooth[:] = 0
                         sent[:] = 0
+                        anchor, anchor_time = None, 0.0
+                        pending[:] = 0
+                        bad_checks, snaps, snap_error = 0, 0, None
+                        last_fix = 0.0
                         user32.SetCursorPos(int(mid[0]), int(mid[1]))
                         if RECENTER_SCANCODE is not None and game_focused():
                             tap_key(RECENTER_SCANCODE)
                         if HOLD_RIGHT_CLICK:
                             mouse(RIGHT_DOWN)
-                        reference = None
                         game_window = user32.GetForegroundWindow()
-                        time.sleep(0.5)   # let the camera settle
-                        reference = save_reference(grab_screen(sct))
-                        across = measure(sct, reference, 0)
-                        # up/down moves the picture by about the same amount
-                        ppc = np.array([across, across])
-                        if across:
-                            return_home(sct, reference, across)
-                        print("Pixels per mouse count:", ppc.round(2))
-                        if not ppc.all():
-                            print("Could not measure movement. Adjust REGION.")
+                        if USE_SCREEN_MATCH:
+                            time.sleep(0.5)   # let the camera settle
+                        reference, ppc = calibrate_screen(sct)
                         print("ON")
 
                 if active and raw is not None:
@@ -336,7 +359,7 @@ def main():
                     move_to(sent + np.clip(step, -MAX_STEP, MAX_STEP))
 
                     # head still and near forward: glide the view into line
-                    if (USE_SCREEN_MATCH and reference is not None and resting
+                    if (USE_SCREEN_MATCH and reference is not None and ppc.all() and resting
                             and user32.GetForegroundWindow() == game_window):
                         if np.abs(pending).max() >= 1:
                             # a little every frame, so it doesn't pulse
@@ -347,31 +370,28 @@ def main():
                             mouse(MOVE, int(move[0]), int(move[1]))
                             pending -= move
                             last_fix = max(last_fix, time.monotonic())
-                        elif time.monotonic() - last_fix > (0.04 if bad_checks else 0.12):
+                        elif time.monotonic() - last_fix > 0.12:
                             last_fix = time.monotonic()
                             found = find_error(grab_screen(sct), reference)
                             diff = None if found is None else found - sent * ppc
-                            if found is None:
-                                lost_since = lost_since or time.monotonic()
-                                snap = time.monotonic() - lost_since >= LOST_TIME
-                            else:
-                                lost_since = None
+                            bad_checks, snap_error = update_snap_checks(
+                                diff, snap_error, bad_checks)
+                            if diff is not None:
                                 off_by = np.abs(diff).max()
-                                bad_checks = bad_checks + 1 if off_by > SNAP_OVER else 0
-                                snap = bad_checks >= SNAP_CHECKS
                                 if off_by <= SNAP_OVER:
                                     snaps = 0
-                            if (snap and snaps < MAX_SNAPS and RECENTER_SCANCODE is not None
+                            if (bad_checks >= SNAP_CHECKS and snaps < MAX_SNAPS
+                                    and RECENTER_SCANCODE is not None
                                     and game_focused()):
                                 print("Snapping: pressing center key")
                                 snaps, bad_checks = snaps + 1, 0
+                                snap_error = None
                                 tap_key(RECENTER_SCANCODE)
                                 center = raw.copy()
                                 smooth[:] = 0
                                 sent[:] = 0
-                                lost_since = None
                                 last_fix = time.monotonic() + 0.3
-                            elif diff is not None and ppc.all():
+                            elif diff is not None and off_by <= SNAP_OVER:
                                 off = np.abs(diff) > np.maximum(HOLD_WITHIN, np.abs(ppc))
                                 pending = np.where(off, -diff / ppc * GLIDE, 0.0)
                                 if off.any():
@@ -379,11 +399,13 @@ def main():
                     else:
                         pending = np.zeros(2)
                         bad_checks = 0
+                        snap_error = None
                         if not resting:
                             snaps = 0
 
                 if not resting:
-                    lost_since = None
+                    pending[:] = 0
+                    bad_checks, snap_error = 0, None
 
                 view = cv2.flip(frame, 1)
                 status = ("NO FACE" if raw is None else
