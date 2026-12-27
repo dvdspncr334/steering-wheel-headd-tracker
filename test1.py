@@ -8,6 +8,10 @@ Run:      python test1.py
 F9  = calibrate and turn on / turn off
 F10 = quit
 
+Set REGION to a textured, mostly stationary part of the cockpit.
+Screen correction pauses when there are not enough reliable feature matches.
+Fast head turns get less smoothing and a higher movement limit.
+
 Privacy: this script collects and sends nothing. Camera frames and screen
 captures are processed in memory and not saved (unless SAVE_DEBUG_IMAGE
 is on). The MediaPipe library it uses has its own metrics reporting.
@@ -33,6 +37,8 @@ STILL_MOVE = 1.5         # degrees of jitter still counted as holding still
 STILL_TIME = 0.2         # seconds held still, facing forward, before recentering
 SMOOTH_STILL = 0.12      # lower = less jitter on small movements
 SMOOTH_MOVING = 0.55     # higher = less lag on big movements
+SMOOTH_FAST = 0.85       # less smoothing during fast head turns
+FAST_HEAD_SPEED = 180.0  # degrees/second for maximum fast-turn response
 USE_BOOST = False        # True = faster turning past BOOST_START
 BOOST_START = 18.0       # head turn (degrees) where the boost begins
 BOOST_RIGHT = 6.0        # speed multiplier looking right (1 = off)
@@ -48,10 +54,11 @@ GAME_TITLES = ("beamng", "city car")  # key is only sent to these windows
 LIMIT_X = 1500           # most mouse counts left/right from home
 LIMIT_Y = 600            # most mouse counts up/down from home
 RETURN_STEP = 50         # counts per frame heading home (lower = gentler)
-# screen matching: a still part of the cockpit, as fractions of the screen
+# Select a mostly stationary part of the cockpit, as fractions of the screen.
 REGION = (0.38, 0.55, 0.62, 0.72)   # left, top, right, bottom
-MIN_MATCH = 0.80         # ignore weak matches (0 to 1)
 SEARCH = 0.2             # how far (fraction of screen) to look for the dash
+MIN_FEATURES = 8         # minimum agreeing cockpit features
+MIN_FEATURE_CELLS = 3    # features must cover this many parts of REGION
 GLIDE = 0.6              # share of the measured error to correct each time
 MAX_NUDGE = 2            # most mouse counts per frame while gliding
 HOLD_WITHIN = 6          # screen pixels of error that count as lined up
@@ -60,6 +67,7 @@ SNAP_CHECKS = 5          # consistent checks in a row before snapping
 SNAP_TOLERANCE = 20      # maximum error change from first snap check (pixels)
 MAX_SNAPS = 3            # give up until you move, if snapping doesn't help
 MAX_STEP = 50            # most mouse counts per frame while tracking
+FAST_MAX_STEP = 120      # larger limit during fast head turns
 USE_SCREEN_MATCH = True  # False = turn picture correction off
 SAVE_DEBUG_IMAGE = False # True = write reference.png for troubleshooting
 CALIBRATE_SECONDS = 1.5  # look straight ahead during this
@@ -129,26 +137,75 @@ def save_reference(screen):
     h, w = screen.shape
     x1, y1 = int(w * REGION[0]), int(h * REGION[1])
     x2, y2 = int(w * REGION[2]), int(h * REGION[3])
-    patch = screen[y1:y2, x1:x2].copy()
     if SAVE_DEBUG_IMAGE:
         cv2.imwrite(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                 "reference.png"), patch)
-    return patch, np.array([x1, y1])
+                                 "reference.png"), screen[y1:y2, x1:x2])
+    mask = np.zeros(screen.shape, dtype=np.uint8)
+    mask[y1:y2, x1:x2] = 255
+    detector = cv2.ORB_create(nfeatures=1500, edgeThreshold=15, fastThreshold=12)
+    keypoints, descriptors = detector.detectAndCompute(screen, mask)
+    if descriptors is None or len(keypoints) < MIN_FEATURES:
+        print("Not enough cockpit features. Adjust REGION and recalibrate.")
+        return None
+    points = np.float32([keypoint.pt for keypoint in keypoints])
+    if feature_cells(points, (x1, y1, x2, y2)) < MIN_FEATURE_CELLS:
+        print("Cockpit features are too close together. Adjust REGION and recalibrate.")
+        return None
+    return points, descriptors, (x1, y1, x2, y2), screen.shape
+
+
+def feature_cells(points, bounds):
+    x1, y1, x2, y2 = bounds
+    columns = np.clip(((points[:, 0] - x1) * 3 / (x2 - x1)).astype(int), 0, 2)
+    rows = np.clip(((points[:, 1] - y1) * 2 / (y2 - y1)).astype(int), 0, 1)
+    return len(set(zip(columns, rows)))
 
 
 def find_error(screen, reference):
-    """How far (screen pixels) the saved patch is from home, or None."""
-    patch, home = reference
+    """Estimate cockpit displacement in full-size screen pixels, or None."""
+    points, descriptors, bounds, original_shape = reference
+    if screen.shape != original_shape:
+        return None
+    x1, y1, x2, y2 = bounds
     pad_x = int(screen.shape[1] * SEARCH)
     pad_y = int(screen.shape[0] * SEARCH)
-    x1, y1 = max(home[0] - pad_x, 0), max(home[1] - pad_y, 0)
-    area = screen[y1:home[1] + patch.shape[0] + pad_y,
-                  x1:home[0] + patch.shape[1] + pad_x]
-    scores = cv2.matchTemplate(area, patch, cv2.TM_CCOEFF_NORMED)
-    _, best, _, spot = cv2.minMaxLoc(scores)
-    if best < MIN_MATCH:
+    mask = np.zeros(screen.shape, dtype=np.uint8)
+    mask[max(y1 - pad_y, 0):min(y2 + pad_y, screen.shape[0]),
+         max(x1 - pad_x, 0):min(x2 + pad_x, screen.shape[1])] = 255
+    detector = cv2.ORB_create(nfeatures=1500, edgeThreshold=15, fastThreshold=12)
+    keypoints, current_descriptors = detector.detectAndCompute(screen, mask)
+    if current_descriptors is None or len(current_descriptors) < 2:
         return None
-    return (np.array(spot) + (x1, y1) - home) * 2
+    pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(descriptors, current_descriptors, k=2)
+    candidates = sorted((pair[0] for pair in pairs
+                         if len(pair) == 2 and pair[0].distance < 64
+                         and pair[0].distance < 0.75 * pair[1].distance),
+                        key=lambda match: match.distance)
+    matches, used = [], set()
+    for match in candidates:
+        if match.trainIdx not in used:
+            matches.append(match)
+            used.add(match.trainIdx)
+    if len(matches) < MIN_FEATURES:
+        return None
+    source = np.float32([points[match.queryIdx] for match in matches])
+    target = np.float32([keypoints[match.trainIdx].pt for match in matches])
+    transform, inliers = cv2.estimateAffinePartial2D(
+        source, target, method=cv2.RANSAC, ransacReprojThreshold=3.0)
+    if transform is None or inliers is None:
+        return None
+    inliers = inliers.ravel().astype(bool)
+    if (inliers.sum() < MIN_FEATURES or inliers.mean() < 0.6
+            or feature_cells(source[inliers], bounds) < MIN_FEATURE_CELLS):
+        return None
+    scale = np.hypot(transform[0, 0], transform[1, 0])
+    if not 0.8 <= scale <= 1.25:
+        return None
+    center = np.array([(x1 + x2) / 2, (y1 + y2) / 2])
+    displacement = transform[:, :2] @ center + transform[:, 2] - center
+    if abs(displacement[0]) > pad_x or abs(displacement[1]) > pad_y:
+        return None
+    return displacement * 2
 
 
 def measure(sct, reference, axis):
@@ -181,6 +238,9 @@ def calibrate_screen(sct):
     if not USE_SCREEN_MATCH:
         return None, np.zeros(2)
     reference = save_reference(grab_screen(sct))
+    if reference is None:
+        print("Screen correction is disabled until recalibration.")
+        return None, np.zeros(2)
     across = measure(sct, reference, 0)
     ppc = np.array([across, across])  # assume up/down has the same sensitivity
     if across:
@@ -225,6 +285,19 @@ def apply_deadzone(angles):
     return angles * ((size - DEADZONE) / size)
 
 
+def tracking_response(raw, previous, elapsed, offset, smooth):
+    speed = 0.0
+    if previous is not None and 0 < elapsed <= 0.25:
+        speed = float(np.hypot(*(raw - previous))) / elapsed
+    fast = min(speed / FAST_HEAD_SPEED, 1.0)
+    lag = min(float(np.hypot(*(offset - smooth))) / 8.0, 1.0)
+    alpha = max(SMOOTH_STILL + (SMOOTH_MOVING - SMOOTH_STILL) * lag,
+                SMOOTH_STILL + (SMOOTH_FAST - SMOOTH_STILL) * fast)
+    max_step = round(MAX_STEP + (FAST_MAX_STEP - MAX_STEP) * fast)
+    return_step = round(RETURN_STEP + (FAST_MAX_STEP - RETURN_STEP) * fast)
+    return alpha, max_step, return_step
+
+
 def main():
     if not os.path.exists(MODEL_PATH):
         raise SystemExit("face_landmarker.task is missing. Download it from "
@@ -256,6 +329,8 @@ def main():
     pending = np.zeros(2)       # correction still to be applied
     bad_checks, snaps = 0, 0
     snap_error = None
+    screen_status = "OFF"
+    previous_raw, previous_time = None, 0.0
     sct = getattr(mss, "MSS", mss.mss)()
     mid = np.array([user32.GetSystemMetrics(0) // 2,
                     user32.GetSystemMetrics(1) // 2])
@@ -296,6 +371,7 @@ def main():
                         if active and HOLD_RIGHT_CLICK:
                             mouse(RIGHT_UP)
                         active, samples = False, None
+                        screen_status = "OFF"
                         print("OFF")
                     else:
                         user32.SetCursorPos(int(mid[0]), int(mid[1]))
@@ -312,6 +388,7 @@ def main():
                         smooth[:] = 0
                         sent[:] = 0
                         anchor, anchor_time = None, 0.0
+                        previous_raw, previous_time = None, 0.0
                         pending[:] = 0
                         bad_checks, snaps, snap_error = 0, 0, None
                         last_fix = 0.0
@@ -324,6 +401,7 @@ def main():
                         if USE_SCREEN_MATCH:
                             time.sleep(0.5)   # let the camera settle
                         reference, ppc = calibrate_screen(sct)
+                        screen_status = "WAITING" if reference is not None and ppc.all() else "OFF"
                         print("ON")
 
                 if active and raw is not None:
@@ -333,9 +411,10 @@ def main():
                         anchor, anchor_time = raw, time.monotonic()
                     resting = (time.monotonic() - anchor_time >= STILL_TIME
                                and np.hypot(*(raw - center)) < FORWARD_ZONE)
-                    # smooth heavily when still, lightly when moving
-                    speed = min(float(np.hypot(*(offset - smooth))) / 8.0, 1.0)
-                    alpha = SMOOTH_STILL + (SMOOTH_MOVING - SMOOTH_STILL) * speed
+                    now = time.monotonic()
+                    alpha, max_step, return_step = tracking_response(
+                        raw, previous_raw, now - previous_time, offset, smooth)
+                    previous_raw, previous_time = raw.copy(), now
                     smooth += alpha * (offset - smooth)
                     if float(np.hypot(*offset)) < DEADZONE:
                         center = center + ADAPT * offset
@@ -355,8 +434,8 @@ def main():
                     returning = np.abs(target) < np.abs(sent)
                     step = target - sent
                     step[returning] = np.clip(step[returning],
-                                              -RETURN_STEP, RETURN_STEP)
-                    move_to(sent + np.clip(step, -MAX_STEP, MAX_STEP))
+                                              -return_step, return_step)
+                    move_to(sent + np.clip(step, -max_step, max_step))
 
                     # head still and near forward: glide the view into line
                     if (USE_SCREEN_MATCH and reference is not None and ppc.all() and resting
@@ -373,6 +452,7 @@ def main():
                         elif time.monotonic() - last_fix > 0.12:
                             last_fix = time.monotonic()
                             found = find_error(grab_screen(sct), reference)
+                            screen_status = "NO MATCH" if found is None else "MATCHED"
                             diff = None if found is None else found - sent * ppc
                             bad_checks, snap_error = update_snap_checks(
                                 diff, snap_error, bad_checks)
@@ -407,12 +487,21 @@ def main():
                     pending[:] = 0
                     bad_checks, snap_error = 0, None
 
+                if raw is None:
+                    previous_raw, previous_time = None, 0.0
+
                 view = cv2.flip(frame, 1)
                 status = ("NO FACE" if raw is None else
                           "CALIBRATING" if samples is not None else
                           "ON" if active else "OFF")
                 cv2.putText(view, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
                             1, (0, 255, 0), 2)
+                alignment = screen_status
+                if (active and screen_status != "OFF"
+                        and (not resting or user32.GetForegroundWindow() != game_window)):
+                    alignment = "PAUSED"
+                cv2.putText(view, f"ALIGNMENT: {alignment}", (10, 110),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
                 if raw is not None and center is not None:
                     turn = raw - center
                     label = ("FORWARD" if np.hypot(*turn) <= FORWARD_ZONE
